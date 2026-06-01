@@ -24,6 +24,16 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from typing import Optional
 
+# dnspython gives accurate CNAME-chain resolution, which the entire
+# provider-identification step depends on. It is optional: when it is not
+# installed we fall back to a more limited stdlib socket lookup.
+try:
+    import dns.resolver
+    import dns.exception
+    _HAS_DNSPYTHON = True
+except ImportError:
+    _HAS_DNSPYTHON = False
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # DATA STRUCTURES
@@ -304,17 +314,79 @@ PROVIDER_RULES = {
 # ─────────────────────────────────────────────────────────────────────────────
 
 def resolve_dns(subdomain: str) -> DNSResult:
-    """Resolve DNS for a subdomain. Follow CNAME chain manually via socket."""
+    """Resolve DNS for a subdomain, following the CNAME chain.
+
+    Provider identification depends entirely on the CNAME target, so accurate
+    resolution matters. Uses dnspython when available; otherwise falls back to
+    a limited stdlib lookup that uses the getaddrinfo canonical name.
+    """
+    if _HAS_DNSPYTHON:
+        return _resolve_dns_dnspython(subdomain)
+    return _resolve_dns_socket(subdomain)
+
+
+def _resolve_dns_dnspython(subdomain: str) -> DNSResult:
+    resolver = dns.resolver.Resolver()
+    resolver.timeout = 5.0
+    resolver.lifetime = 5.0
+
+    # Follow the CNAME chain to its end, guarding against loops.
+    cname_chain = []
+    final_cname = None
+    name = subdomain
+    seen = set()
+    while name not in seen:
+        seen.add(name)
+        try:
+            answer = resolver.resolve(name, "CNAME")
+        except (dns.resolver.NoAnswer, dns.resolver.NXDOMAIN):
+            break
+        except dns.exception.DNSException:
+            break
+        target = str(answer[0].target).rstrip(".")
+        cname_chain.append(target)
+        final_cname = target
+        name = target
+
+    # Resolve the A record (dnspython follows the CNAME chain automatically).
+    ip = None
     try:
-        # getaddrinfo gives us the final IP
-        infos = socket.getaddrinfo(subdomain, None)
-        ip = infos[0][4][0] if infos else None
+        a_answer = resolver.resolve(subdomain, "A")
+        if a_answer:
+            ip = a_answer[0].address
+    except dns.exception.DNSException:
+        ip = None
 
-        # Try to get CNAME via getfqdn (best effort in stdlib)
-        fqdn = socket.getfqdn(subdomain)
-        cname = fqdn if fqdn != subdomain else None
+    # A dangling CNAME (CNAME present, target unregistered → no A record) is
+    # exactly the takeover case, so the name still "exists" if either resolves.
+    exists = bool(ip) or final_cname is not None
+    if not exists:
+        return DNSResult(exists=False)
 
-        return DNSResult(exists=True, ip=ip, cname=cname)
+    return DNSResult(
+        exists=True,
+        cname=final_cname,
+        ip=ip,
+        raw_cname_chain=cname_chain,
+    )
+
+
+def _resolve_dns_socket(subdomain: str) -> DNSResult:
+    """Stdlib fallback. Cannot expose the full CNAME chain, but the
+    getaddrinfo canonical name (AI_CANONNAME) is the end of the chain, which
+    is far more reliable than socket.getfqdn (a reverse-DNS lookup)."""
+    try:
+        infos = socket.getaddrinfo(
+            subdomain, None, proto=socket.IPPROTO_TCP, flags=socket.AI_CANONNAME
+        )
+        if not infos:
+            return DNSResult(exists=False)
+        ip = infos[0][4][0]
+        canon = infos[0][3] or ""
+        canon = canon.rstrip(".")
+        cname = canon if canon and canon.lower() != subdomain.lower() else None
+        chain = [cname] if cname else []
+        return DNSResult(exists=True, ip=ip, cname=cname, raw_cname_chain=chain)
     except (socket.gaierror, socket.herror, OSError):
         return DNSResult(exists=False)
 
@@ -364,6 +436,7 @@ def fetch_http(subdomain: str, timeout: int = 10) -> HTTPResponse:
         "Connection": "close",
     }
 
+    last_error = None
     for scheme in ("https", "http"):
         url = f"{scheme}://{subdomain}"
         req = urllib.request.Request(url, headers=headers)
@@ -379,6 +452,8 @@ def fetch_http(subdomain: str, timeout: int = 10) -> HTTPResponse:
                     title=_extract_title(body),
                 )
         except urllib.error.HTTPError as e:
+            # An HTTP error response (404/410/…) is still a valid response and
+            # carries the very fingerprint we care about, so return it.
             body = ""
             try:
                 body = e.read(1024 * 256).decode("utf-8", errors="replace")
@@ -391,11 +466,15 @@ def fetch_http(subdomain: str, timeout: int = 10) -> HTTPResponse:
                 title=_extract_title(body),
             )
         except urllib.error.URLError as e:
-            return HTTPResponse(status=0, error=str(e.reason))
+            # Connection-level failure (refused, TLS, timeout): try the next
+            # scheme before giving up.
+            last_error = str(e.reason)
+            continue
         except Exception as e:
-            return HTTPResponse(status=0, error=str(e))
+            last_error = str(e)
+            continue
 
-    return HTTPResponse(status=0, error="All schemes failed")
+    return HTTPResponse(status=0, error=last_error or "All schemes failed")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -546,8 +625,8 @@ def extract_resource_name(dns: DNSResult, provider: str) -> Optional[str]:
         return m.group(1) if m else None
 
     if provider == "heroku":
-        # appname.herokuapp.com
-        m = re.match(r"^([a-z0-9_-]+)\.herokudns|herokufoo", cname)
+        # appname.herokuapp.com / appname.herokussl.com / xxx.herokudns.com
+        m = re.match(r"^([a-z0-9_-]+)\.heroku(?:app|ssl|dns)\.", cname)
         return m.group(1) if m else None
 
     if provider == "cargo":
@@ -678,6 +757,7 @@ def scan_subdomain(subdomain: str, verbose: bool = False) -> Optional[dict]:
     candidate["dns"] = {
         "ip": dns.ip,
         "cname": dns.cname,
+        "cname_chain": dns.raw_cname_chain,
     }
     log(f"DNS: ip={dns.ip}, cname={dns.cname}")
 
@@ -812,6 +892,14 @@ def print_result_summary(results: list):
 
 
 def main():
+    # The banner and risk icons use Unicode that the default Windows console
+    # encoding (cp1252) cannot render; force UTF-8 so the tool runs anywhere.
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8")
+        except (AttributeError, OSError):
+            pass
+
     print_banner()
 
     parser = argparse.ArgumentParser(
@@ -834,7 +922,11 @@ def main():
         sys.exit(1)
 
     print(f"[*] Loaded {len(subdomains)} subdomains from {args.input}")
-    print(f"[*] Threads: {args.threads}  |  Verbose: {args.verbose}\n")
+    print(f"[*] Threads: {args.threads}  |  Verbose: {args.verbose}")
+    if not _HAS_DNSPYTHON:
+        print("[!] dnspython not installed — CNAME resolution is degraded. "
+              "Install it for best accuracy:  pip install dnspython")
+    print()
 
     results = []
     risk_order = {"HIGH": 0, "MEDIUM": 1, "LOW": 2, "NEGLIGIBLE": 3}

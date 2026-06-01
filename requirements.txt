@@ -1,0 +1,4 @@
+# Optional but strongly recommended: accurate CNAME-chain resolution.
+# Without it the scanner falls back to a limited stdlib lookup and prints a
+# warning. Everything else uses only the Python standard library.
+dnspython>=2.4.0

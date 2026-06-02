@@ -4,7 +4,7 @@ __pycache__/
 *.egg-info/
 .venv/
 venv/
-
+.gitignore
 # Scan outputs
 results.json
 *.results.json

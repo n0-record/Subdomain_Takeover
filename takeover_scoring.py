@@ -8,12 +8,13 @@ Uses a weighted evidence scoring system:
   → Provider-specific verification → Claimability check → Risk score
 
 Author: Generated for responsible disclosure research
-Usage:  python3 subdomain_takeover_scanner.py -i subs.txt -o results.json
+Usage:  python3 takeover_scoring.py -i subs.txt -o results.json
 """
 
 import argparse
 import json
 import socket
+import ssl
 import sys
 import time
 import random
@@ -142,7 +143,6 @@ FINGERPRINTS = {
     ],
     "surge": [
         ("body", "project not found"),
-        ("body", "surge.sh"),
     ],
     "vercel": [
         ("body", "The deployment could not be found"),
@@ -178,7 +178,6 @@ FINGERPRINTS = {
     ],
     "statuspage": [
         ("body", "You are being redirected"),
-        ("body", "redirecting"),
     ],
     "cloudfront": [
         ("body", "Bad request"),
@@ -202,7 +201,6 @@ FINGERPRINTS = {
     ],
     "hubspot": [
         ("body", "does not exist"),
-        ("body", "hubspot"),
     ],
     "readme_io": [
         ("body", "Project doesnt exist... yet"),
@@ -217,9 +215,13 @@ FINGERPRINTS = {
 # CNAME → PROVIDER MAPPING
 # ─────────────────────────────────────────────────────────────────────────────
 
+# Keys are DNS suffixes: "github.io" matches "user.github.io" but not
+# "github.io.evil.com". S3 is matched by _S3_CNAME_RE below instead, because a
+# bare "amazonaws.com" would also catch ELB, EC2, API Gateway, etc.
 CNAME_PROVIDERS = {
     "github.io":             "github_pages",
     "github.com":            "github_pages",
+    "herokuapp.com":         "heroku",
     "herokussl.com":         "heroku",
     "herokudns.com":         "heroku",
     "heroku.com":            "heroku",
@@ -228,9 +230,6 @@ CNAME_PROVIDERS = {
     "fastly.net":            "fastly",
     "cargo.site":            "cargo",
     "cargocollective.com":   "cargo",
-    "amazonaws.com":         "s3",
-    "s3.amazonaws.com":      "s3",
-    "s3-website":            "s3",
     "azurewebsites.net":     "azure",
     "cloudapp.net":          "azure",
     "trafficmanager.net":    "azure",
@@ -270,6 +269,10 @@ CNAME_PROVIDERS = {
     "readme.io":             "readme_io",
     "acquia-sites.com":      "acquia",
 }
+
+# S3 endpoints: bucket.s3.amazonaws.com, bucket.s3.us-east-1.amazonaws.com,
+# bucket.s3-website-us-east-1.amazonaws.com, bucket.s3-website.eu-west-1.amazonaws.com, ...
+_S3_CNAME_RE = re.compile(r"(^|\.)s3([.-][a-z0-9-]+)*\.amazonaws\.com(\.cn)?$")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -395,16 +398,33 @@ def _resolve_dns_socket(subdomain: str) -> DNSResult:
 # STEP 2: PROVIDER IDENTIFICATION
 # ─────────────────────────────────────────────────────────────────────────────
 
-def identify_provider(dns: DNSResult) -> Optional[str]:
-    """Match CNAME or IP patterns to a known provider."""
-    if not dns.cname:
-        return None
+def _match_provider(host: str) -> Optional[str]:
+    """Map one hostname to a provider by DNS suffix (longest suffix wins)."""
+    host = host.lower().rstrip(".")
+    if _S3_CNAME_RE.search(host):
+        return "s3"
+    best = None
+    for suffix, provider in CNAME_PROVIDERS.items():
+        if host == suffix or host.endswith("." + suffix):
+            if best is None or len(suffix) > len(best[0]):
+                best = (suffix, provider)
+    return best[1] if best else None
 
-    cname_lower = dns.cname.lower()
-    for pattern, provider in CNAME_PROVIDERS.items():
-        if pattern in cname_lower:
-            return provider
 
+def identify_provider(dns_result: DNSResult) -> Optional[tuple]:
+    """Return (provider, matching_cname) for the first CNAME hop that belongs
+    to a known provider, or None.
+
+    The whole chain is walked, not just its last hop: providers often CNAME
+    onward to internal infrastructure (bucket.s3.amazonaws.com ->
+    s3-1-w.amazonaws.com, app.azurewebsites.net -> waws-prod-....cloudapp.net),
+    and only the first hop carries the resource name (bucket, app, user).
+    """
+    chain = dns_result.raw_cname_chain or ([dns_result.cname] if dns_result.cname else [])
+    for name in chain:
+        provider = _match_provider(name)
+        if provider:
+            return provider, name
     return None
 
 
@@ -419,6 +439,15 @@ USER_AGENTS = [
     "(KHTML, like Gecko) Version/17.4.1 Safari/605.1.15",
     "Mozilla/5.0 (X11; Linux x86_64; rv:125.0) Gecko/20100101 Firefox/125.0",
 ]
+
+
+# A dangling custom domain almost never has a valid certificate for its own
+# name (GitHub/Heroku/Azure serve their wildcard cert), so a verifying fetch
+# fails before the error page -- the fingerprint -- can be read. We only read
+# the page to fingerprint it, so certificate checks are off for this fetch.
+_FETCH_SSL_CTX = ssl.create_default_context()
+_FETCH_SSL_CTX.check_hostname = False
+_FETCH_SSL_CTX.verify_mode = ssl.CERT_NONE
 
 
 def _extract_title(body: str) -> str:
@@ -441,7 +470,7 @@ def fetch_http(subdomain: str, timeout: int = 10) -> HTTPResponse:
         url = f"{scheme}://{subdomain}"
         req = urllib.request.Request(url, headers=headers)
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with urllib.request.urlopen(req, timeout=timeout, context=_FETCH_SSL_CTX) as resp:
                 body_bytes = resp.read(1024 * 512)   # max 512 KB
                 body = body_bytes.decode("utf-8", errors="replace")
                 resp_headers = dict(resp.headers)
@@ -481,23 +510,29 @@ def fetch_http(subdomain: str, timeout: int = 10) -> HTTPResponse:
 # STEP 4: FINGERPRINT MATCHING
 # ─────────────────────────────────────────────────────────────────────────────
 
-def match_fingerprint(response: HTTPResponse) -> Optional[dict]:
-    """Return matched provider + pattern or None."""
+def match_fingerprint(response: HTTPResponse, provider: str) -> Optional[dict]:
+    """Return the matched pattern for *provider*'s fingerprints, or None.
+
+    Only the provider identified from the CNAME is checked. Checking every
+    provider let generic strings from unrelated services ("does not exist",
+    "Bad request", ...) award +30 to any page that happened to contain them.
+    """
     body_lower = response.body.lower()
     title_lower = response.title.lower()
 
-    for provider, patterns in FINGERPRINTS.items():
-        for (field, pattern) in patterns:
-            pattern_lower = pattern.lower()
-            if field == "body" and pattern_lower and pattern_lower in body_lower:
-                return {"provider": provider, "matched_field": "body", "pattern": pattern}
-            elif field == "title" and pattern_lower and pattern_lower in title_lower:
-                return {"provider": provider, "matched_field": "title", "pattern": pattern}
-            elif field.startswith("header:"):
-                hname = field.split(":", 1)[1]
-                hval = response.headers.get(hname, "").lower()
-                if pattern_lower and pattern_lower in hval:
-                    return {"provider": provider, "matched_field": field, "pattern": pattern}
+    for (field, pattern) in FINGERPRINTS.get(provider, []):
+        pattern_lower = pattern.lower()
+        if not pattern_lower:
+            continue
+        if field == "body" and pattern_lower in body_lower:
+            return {"provider": provider, "matched_field": "body", "pattern": pattern}
+        elif field == "title" and pattern_lower in title_lower:
+            return {"provider": provider, "matched_field": "title", "pattern": pattern}
+        elif field.startswith("header:"):
+            hname = field.split(":", 1)[1]
+            hval = response.headers.get(hname, "").lower()
+            if pattern_lower in hval:
+                return {"provider": provider, "matched_field": field, "pattern": pattern}
 
     return None
 
@@ -607,12 +642,13 @@ def provider_verify(provider: str, dns: DNSResult, response: HTTPResponse) -> Pr
 # for most providers because automated claiming checks require auth tokens.
 # ─────────────────────────────────────────────────────────────────────────────
 
-def extract_resource_name(dns: DNSResult, provider: str) -> Optional[str]:
-    """Try to extract the resource identifier (bucket, app name, etc.) from CNAME."""
-    if not dns.cname:
+def extract_resource_name(provider_cname: Optional[str], provider: str) -> Optional[str]:
+    """Try to extract the resource identifier (bucket, app name, etc.) from the
+    CNAME hop that matched the provider (see identify_provider)."""
+    if not provider_cname:
         return None
 
-    cname = dns.cname.lower().rstrip(".")
+    cname = provider_cname.lower().rstrip(".")
 
     if provider == "s3":
         # bucket-name.s3.amazonaws.com or bucket-name.s3-website-region.amazonaws.com
@@ -653,7 +689,12 @@ def test_claimability(provider: str, resource_name: Optional[str]) -> ClaimResul
 
     # --- S3: check if bucket name is available via HEAD ---
     if provider == "s3":
-        url = f"https://{resource_name}.s3.amazonaws.com/"
+        # Bucket names with dots break TLS on the virtual-hosted URL (the
+        # *.s3.amazonaws.com wildcard covers one label only), so use path style.
+        if "." in resource_name:
+            url = f"https://s3.amazonaws.com/{resource_name}"
+        else:
+            url = f"https://{resource_name}.s3.amazonaws.com/"
         try:
             req = urllib.request.Request(url, method="HEAD",
                                          headers={"User-Agent": random.choice(USER_AGENTS)})
@@ -664,6 +705,9 @@ def test_claimability(provider: str, resource_name: Optional[str]) -> ClaimResul
             if e.code == 403:
                 # Bucket exists but is private
                 return ClaimResult(claimable=False, notes="Bucket exists (private/403)")
+            if e.code in (301, 307, 400):
+                # S3 answers a bucket in another region with a redirect: it exists.
+                return ClaimResult(claimable=False, notes=f"Bucket exists (HTTP {e.code}, other region)")
             if e.code == 404:
                 return ClaimResult(claimable=True, method="Register S3 bucket",
                                    notes=f"Bucket '{resource_name}' appears unclaimed")
@@ -762,12 +806,14 @@ def scan_subdomain(subdomain: str, verbose: bool = False) -> Optional[dict]:
     log(f"DNS: ip={dns.ip}, cname={dns.cname}")
 
     # ── STEP 2: PROVIDER ─────────────────────────────────────────────────────
-    provider = identify_provider(dns)
-    if not provider:
+    match = identify_provider(dns)
+    if not match:
         log("Provider: unknown → skip (no CNAME match)")
         return None
+    provider, provider_cname = match
 
     candidate["provider"] = provider
+    candidate["provider_cname"] = provider_cname
     candidate["score"] += 20
     candidate["evidence"].append(f"Provider identified: {provider} (+20)")
     log(f"Provider: {provider}")
@@ -782,7 +828,7 @@ def scan_subdomain(subdomain: str, verbose: bool = False) -> Optional[dict]:
         # Don't skip — a connection refusal with known provider is still interesting
 
     # ── STEP 4: FINGERPRINT ──────────────────────────────────────────────────
-    fingerprint = match_fingerprint(response)
+    fingerprint = match_fingerprint(response, provider)
     if fingerprint:
         candidate["score"] += 30
         candidate["fingerprint"] = fingerprint
@@ -821,7 +867,7 @@ def scan_subdomain(subdomain: str, verbose: bool = False) -> Optional[dict]:
     log(f"Provider check: dangling={pv.dangling}, ownership_req={pv.ownership_required}, exists={pv.resource_exists}")
 
     # ── STEP 7: CLAIMABILITY ─────────────────────────────────────────────────
-    resource_name = extract_resource_name(dns, provider)
+    resource_name = extract_resource_name(provider_cname, provider)
     claim = test_claimability(provider, resource_name)
     candidate["resource_name"] = resource_name
     candidate["claimability"] = {
@@ -849,6 +895,24 @@ def scan_subdomain(subdomain: str, verbose: bool = False) -> Optional[dict]:
 # ─────────────────────────────────────────────────────────────────────────────
 # CLI ENTRY POINT
 # ─────────────────────────────────────────────────────────────────────────────
+
+def normalize_host(line: str) -> Optional[str]:
+    """Turn one input line into a bare hostname, or None to skip it.
+
+    Accepts plain hosts and the URL-style lines other tools emit
+    ("https://shop.example.com:8443/path", "https://x.example.com [200]").
+    """
+    s = line.strip()
+    if not s or s.startswith("#"):
+        return None
+    s = s.split()[0]                                   # drop trailing "[200]" etc.
+    s = re.sub(r"^[a-z][a-z0-9+.-]*://", "", s, flags=re.IGNORECASE)
+    s = re.split(r"[/?#]", s, maxsplit=1)[0]           # path / query / fragment
+    s = s.rsplit("@", 1)[-1]                           # user@host
+    s = re.sub(r":\d+$", "", s)                        # port
+    s = s.strip(".").lower()
+    return s or None
+
 
 def print_banner():
     print("""
@@ -915,10 +979,17 @@ def main():
     args = parser.parse_args()
 
     try:
-        with open(args.input) as f:
-            subdomains = [line.strip() for line in f if line.strip() and not line.startswith("#")]
+        # utf-8-sig: tolerate a BOM from files saved by Windows editors.
+        with open(args.input, encoding="utf-8-sig", errors="replace") as f:
+            hosts = (normalize_host(line) for line in f)
+            # dict.fromkeys dedupes while keeping the input order.
+            subdomains = list(dict.fromkeys(h for h in hosts if h))
     except FileNotFoundError:
         print(f"[ERROR] Input file not found: {args.input}")
+        sys.exit(1)
+
+    if not subdomains:
+        print(f"[ERROR] No subdomains found in {args.input}")
         sys.exit(1)
 
     print(f"[*] Loaded {len(subdomains)} subdomains from {args.input}")
@@ -938,6 +1009,8 @@ def main():
         for future in as_completed(futures):
             done += 1
             sd = futures[future]
+            # Wipe the progress bar line so result lines don't get appended to it.
+            print("\r" + " " * 70 + "\r", end="")
             try:
                 result = future.result()
                 if result:

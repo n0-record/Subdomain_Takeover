@@ -1,0 +1,2 @@
+# LF so "./takeover_scoring.py" works on Linux (shebang breaks with CRLF).
+*.py text eol=lf
